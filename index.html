@@ -1,0 +1,264 @@
+<!doctype html>
+<!--
+  ============================================================
+  DEPOT — chat web page (served to phones by the Pi's Python server)
+  ============================================================
+  This is ONE single HTML page, containing:
+    1. The HTML layout (the page you SEE).
+    2. The CSS styling (colors, shapes, small animations).
+    3. JavaScript inside <script> … </script> that does the chatting.
+  No build tools, no npm, no extra files. One page = the whole app.
+
+  HOW DATA FLOWS:
+   - To RECEIVE messages, the page opens one permanent connection:
+         EventSource('/api/stream?user=NAME&after=LAST_ID')
+     … and the server keeps pushing new messages into it. The browser
+     function render() shows them on screen.
+   - To SEND a message, the page does a normal fetch() POST to
+         /api/send
+     … with your nickname and text. The server saves it and broadcasts.
+
+  THE 'lastId' TRICK:
+     Every chat message gets an ID number from the database (1, 2, 3, …).
+     The page remembers the biggest ID it has shown (localStorage).
+     On reconnect, it sends 'after=<lastId>' so the server only sends
+     messages it hasn't seen. That's why refreshing doesn't double-post.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DEPOT</title>
+<style>
+  /* ============================================================
+     STYLE — how everything looks
+     ============================================================ */
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body { font-family: system-ui, sans-serif; background: #0d1117; color: #e6edf3;
+         display: flex; flex-direction: column; }  /* column = header/msgs/bar */
+
+  /* the green/red status dot: on = connected, off = reconnecting */
+  @keyframes pulse { 0%{opacity:1} 50%{opacity:.35} 100%{opacity:1} }
+  #dot.on { animation: pulse 2.5s infinite; }
+
+  header { padding: 10px 14px; background: #161b22; border-bottom: 1px solid #30363d;
+           display: flex; align-items: center; gap: 10px; }
+  .logo { font-size: 1.2rem; }
+  header h1 { font-size: 1.05rem; flex: 1; letter-spacing: 1px; }
+  #dot { width: 10px; height: 10px; border-radius: 50%; background: #f85149; }
+  #dot.on { background: #3fb950; }
+  header button { background: none; border: none; color: #f85149; font-size: 1.05rem;
+                  cursor: pointer; padding: 6px 8px; border-radius: 8px; }
+  header button:hover { background: #30363d; }
+  #me { color: #58a6ff; font-size: .8rem; }
+
+  #msgs { flex: 1; overflow-y: auto; padding: 14px 12px; scroll-behavior: smooth;
+          display: flex; flex-direction: column; gap: 8px; }
+
+  /* ONE message bubble = .row (avatar+bubble), inside .msg (the bubble itself) */
+  .row { display: flex; gap: 8px; max-width: 82%; animation: pop .18s ease-out; }
+  .row.me-row { align-self: flex-end; flex-direction: row-reverse; }   /* your msgs on right */
+  @keyframes pop { from { opacity: 0; transform: translateY(6px); }
+                   to   { opacity: 1; transform: none; } }
+  .avatar { width: 30px; height: 30px; border-radius: 50%; flex-shrink: 0;
+            display: flex; align-items: center; justify-content: center;
+            font-size: .8rem; font-weight: 700; color: #fff; }
+  .msg { padding: 8px 12px; border-radius: 14px; line-height: 1.35;
+         word-break: break-word; font-size: .95rem; }
+  .me   { background: #1f6feb; color: #fff; border-bottom-right-radius: 4px; }
+  .them { background: #21262d; border-bottom-left-radius: 4px; }
+  .who  { font-size: .72rem; font-weight: 600; color: #79c0ff; margin-bottom: 2px; }
+  .time { font-size: .65rem; opacity: .55; margin-top: 3px; text-align: right; }
+  .sys  { align-self: center; font-size: .75rem; color: #7d8590; }
+  .empty { align-self: center; text-align: center; color: #7d8590; margin-top: 18vh;
+           font-size: .9rem; }
+  .empty .big { font-size: 2.4rem; margin-bottom: 10px; }
+
+  /* the bottom typing bar */
+  form { display: flex; gap: 8px; padding: 10px 12px; background: #161b22;
+         border-top: 1px solid #30363d;
+         padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+  input { flex: 1; padding: 12px 14px; border-radius: 22px; border: 1px solid #30363d;
+          background: #0d1117; color: #e6edf3; font-size: 1rem; outline: none; }
+  input:focus { border-color: #1f6feb; }
+  button.send { padding: 0 22px; border-radius: 22px; border: none; background: #1f6feb;
+                color: #fff; font-size: 1rem; font-weight: 600; transition: transform .08s; }
+  button.send:active { transform: scale(.94); }
+
+  /* the "enter your nickname" screen that covers everything at first */
+  #gate { position: fixed; inset: 0;
+          background: radial-gradient(circle at 50% 30%, #16213a, #0d1117);
+          display: flex; flex-direction: column; align-items: center; justify-content: center;
+          gap: 18px; padding: 24px; text-align: center; z-index: 9; }
+  #gate h2 { font-size: 1.5rem; letter-spacing: 2px; }
+  #gate .big { font-size: 2.6rem; }
+  #gate input { width: 230px; text-align: center; border-radius: 24px; }
+  #gate button { padding: 12px 32px; border-radius: 24px; letter-spacing: .5px; }
+  #gate .hint { color: #7d8590; font-size: .85rem; }
+</style>
+</head>
+<body>
+
+<!-- The nickname picker "gate" — covers the screen until you type a name -->
+<div id="gate">
+  <div class="big">📦</div>
+  <h2>DEPOT</h2>
+  <p class="hint">offline messaging · no internet needed</p>
+  <input id="uname" placeholder="Your nickname" maxlength="20" autocomplete="off">
+  <button class="send" onclick="join()">Enter depot</button>
+</div>
+
+<!-- top bar: logo, your name, connection dot, clear-history button -->
+<header>
+  <span class="logo">📦</span>
+  <h1>DEPOT</h1>
+  <span id="me"></span>
+  <div id="dot"></div>
+  <button title="Clear chat (everyone)" onclick="clearChat()">🗑</button>
+</header>
+
+<!-- where every message appears — the scrolling chat area -->
+<div id="msgs">
+  <div class="empty" id="welcome">
+    <div class="big">💬</div>Say hi — start the conversation.
+  </div>
+</div>
+
+<!-- the bottom "type and send" bar -->
+<form onsubmit="send(); return false;">
+  <input id="box" placeholder="Message…" autocomplete="off" maxlength="2000">
+  <button class="send">➤</button>
+</form>
+
+<script>
+/* ============================================================
+   JAVASCRIPT — the actual chatting logic
+   ============================================================ */
+const MSGS = document.getElementById('msgs');
+const DOT  = document.getElementById('dot');
+const ME_EL = document.getElementById('me');
+
+let me = '';                    // your nickname (set by join())
+let es = null;                  // the EventSource connection (radio channel)
+let lastId = parseInt(localStorage.depot_lastid || 0, 10);  // newest message id we've seen
+
+// Colour palette for the little round avatar next to a message.
+// Each nickname gets a colour by doing math on its letters — so
+// the same nickname always gets the same colour (deterministic).
+const AVATAR_COLORS = ['#238636','#a371f7','#f778ba','#ffab70','#d29922','#db61a2','#58a6ff'];
+function avatarColor(name) {
+  let h = 0;
+  for (const ch of name) h = (h * 31 + ch.charCodeAt(0)) & 0xfff;
+  return AVATAR_COLORS[h % AVATAR_COLORS.length];
+}
+
+/* Called when you press "Enter depot": store nickname, connect. */
+function join() {
+  me = document.getElementById('uname').value.trim();
+  if (!me) { alert('Enter a nickname'); return; }
+  localStorage.depot_name = me;
+  document.getElementById('gate').style.display = 'none';   // hide the picker
+  ME_EL.textContent = me;
+  connect();
+}
+
+/* Opens the permanent SSE connection to the Pi:
+   "hello server, I'm <me>, give me everything after message id <lastId>". */
+function connect() {
+  if (es) es.close();
+  DOT.classList.remove('on');
+  es = new EventSource('/api/stream?user=' + encodeURIComponent(me) + '&after=' + lastId);
+  es.addEventListener('connected', () => DOT.classList.add('on'));
+  es.onerror = () => { DOT.classList.remove('on'); es.close();
+                       setTimeout(connect, 1200); };               // retry in 1.2 s
+  es.onmessage = (e) => { try { render(JSON.parse(e.data)); } catch (err) {} };
+}
+
+/* Turns a unix timestamp into "14:32" style text for under a bubble. */
+function timeStr(ts) {
+  const d = new Date(ts * 1000);
+  return d.getHours().toString().padStart(2,'0') + ':' +
+         d.getMinutes().toString().padStart(2,'0');
+}
+
+/* Shows one incoming event on screen. Event kinds:
+     msg    = a chat bubble (someone said something)
+     system = "X joined" / "X left" notices
+     clear  = someone wiped the chat — blank EVERYTHING on your screen   */
+function render(d) {
+  const el = document.createElement('div');
+  if (d.type === 'msg') {
+    if (d.id) { lastId = Math.max(lastId, d.id); localStorage.depot_lastid = lastId; }
+    const mine = d.user === me;
+    const row = document.createElement('div');
+    row.className = 'row ' + (mine ? 'me-row' : '');
+    if (!mine) {                            // other people's messages get an avatar
+      const av = document.createElement('div');
+      av.className = 'avatar';
+      av.style.background = avatarColor(d.user);
+      av.textContent = d.user.slice(0,1).toUpperCase();
+      row.appendChild(av);
+    }
+    const inner = document.createElement('div');
+    inner.className = 'msg ' + (mine ? 'me' : 'them');
+    if (!mine) {
+      const w = document.createElement('div');
+      w.className = 'who'; w.textContent = d.user;
+      inner.appendChild(w);
+    }
+    inner.appendChild(document.createTextNode(d.text));
+    const t = document.createElement('div');
+    t.className = 'time'; t.textContent = timeStr(d.ts);
+    inner.appendChild(t);
+    row.appendChild(inner);
+    el.appendChild(row);
+  } else if (d.type === 'system') {
+    el.className = 'msg sys';
+    el.textContent = d.text;
+  } else if (d.type === 'clear') {
+    clearLocal(false);                      // empty screen + forget lastId
+    return;
+  } else return;
+  const welcome = document.getElementById('welcome');
+  if (welcome) welcome.remove();            // hide "Say hi" on first message
+  MSGS.appendChild(el);
+  MSGS.scrollTop = MSGS.scrollHeight;       // auto-scroll to newest message
+}
+
+/* EMPTY the screen locally (called after a clear, or during clear broadcast). */
+function clearLocal(showNotice) {
+  MSGS.innerHTML = '';
+  lastId = 0;
+  localStorage.depot_lastid = 0;
+  if (showNotice) {
+    const s = document.createElement('div');
+    s.className = 'msg sys'; s.textContent = 'Chat cleared.';
+    MSGS.appendChild(s);
+  }
+}
+
+/* The 🗑 button handler: confirm → ask the server to wipe → blank locally.
+   (The server also pushes a 'clear' to everyone else.) */
+function clearChat() {
+  if (!confirm('Clear the chat for EVERYONE?\nThis wipes the whole history.')) return;
+  fetch('/api/clear', { method: 'POST' })
+    .then(r => { if (!r.ok) alert('Clear failed — server error'); });
+  clearLocal(true);
+}
+
+/* Called when you press ➤ or hit Enter in the box. */
+function send() {
+  const t = BOX.value.trim();
+  if (!t) return;
+  fetch('/api/send', { method: 'POST',
+                       headers: { 'Content-Type': 'application/json' },
+                       body: JSON.stringify({ user: me, text: t }) });
+  BOX.value = '';         // clear the input immediately (server echoes the
+  BOX.focus();            // bubble back to you with its real ID/timestamp)
+}
+const BOX = document.getElementById('box');
+BOX.focus();
+</script>
+</body>
+</html>
