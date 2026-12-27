@@ -131,10 +131,7 @@ neopi/
 ├── hostapd.conf          # Wi-Fi AP config (SSID: depot)
 ├── dnsmasq-depot.conf    # DHCP server config
 ├── systemd/              # 3 auto-boot service definitions
-├── deploy.sh             # One-command deploy helper
-├── depot-guide.html      # Illustrated walkthrough
-├── DEPOT Project Guide.pdf
-└── neopi_proj_IP_issues.md   # Full network-debugging saga (APIPA, ICS, mDNS…)
+└── deploy.sh             # One-command deploy helper
 ```
 
 <div align="center">
